@@ -273,6 +273,20 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section("Shortcut") {
+                Toggle(
+                    "Toggle the overlay with \(GlobalHotKey.displayName)",
+                    isOn: $preferences.overlayToggleHotKeyEnabled
+                )
+                Text(
+                    "Works from any app, so you can pin and unpin the overlay without "
+                        + "coming back here. If another app already owns the combination "
+                        + "the shortcut won't register — Settings → Logs will say so."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }

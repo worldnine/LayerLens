@@ -11,6 +11,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let overlay     = OverlayController()
     let updater     = UpdateController()
 
+    /// Global overlay-toggle shortcut. Held here because it has to outlive
+    /// any view: the whole point is that it fires while another app is
+    /// focused. `GlobalHotKey` hands `self` to Carbon unretained, so this
+    /// reference is what keeps it alive.
+    private var overlayHotKey: GlobalHotKey?
+    private var hotKeyObserver: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu-bar app: no dock icon, doesn't steal activation when shown.
         NSApp.setActivationPolicy(.accessory)
@@ -57,12 +64,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // step, and it's idempotent.
         appState.enableKeystrokeListeningIfGranted()
 
+        // Global overlay toggle. Without it the overlay can only be shown
+        // from Settings → General, which is a lot of clicks for something
+        // you want to glance at.
+        setUpOverlayHotKey()
+
         // Telemetry: configure (no-op when opted out) and send the
         // App.Launched signal so we can count active installs by anon
         // user hash. Default opt-in is false; the user is asked during
         // onboarding's privacy step. See Telemetry.swift / PRIVACY.md.
         Telemetry.configureIfEnabled(preferences: preferences)
         Telemetry.send("App.Launched", preferences: preferences)
+    }
+
+    /// Register the overlay-toggle hotkey (when enabled) and keep it in step
+    /// with the Settings toggle. Unregistering on disable matters: a live
+    /// registration swallows the keystroke process-wide, so leaving it
+    /// installed would keep the combination away from other apps.
+    private func setUpOverlayHotKey() {
+        let hotKey = GlobalHotKey { [weak self] in
+            self?.overlay.toggle()
+        }
+        overlayHotKey = hotKey
+        if preferences.overlayToggleHotKeyEnabled {
+            hotKey.register()
+        }
+
+        hotKeyObserver = NotificationCenter.default.addObserver(
+            forName: .overlayToggleHotKeyEnabledChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let hotKey = self.overlayHotKey else { return }
+                if self.preferences.overlayToggleHotKeyEnabled {
+                    hotKey.register()
+                } else {
+                    hotKey.unregister()
+                }
+            }
+        }
     }
 }
 

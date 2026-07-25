@@ -59,6 +59,13 @@ public enum OverlayPlacement: String, Sendable, CaseIterable, Identifiable {
     }
 }
 
+extension Notification.Name {
+    /// Posted when `Preferences.overlayToggleHotKeyEnabled` changes, so
+    /// whoever owns the Carbon registration can register / unregister.
+    static let overlayToggleHotKeyEnabledChanged =
+        Notification.Name("LayerLensOverlayToggleHotKeyEnabledChanged")
+}
+
 /// User-visible preferences persisted to `UserDefaults`. Kept tiny on purpose;
 /// most "settings" can derive from the connected device or live state.
 @MainActor
@@ -68,6 +75,7 @@ final class Preferences {
 
     private static let autoConnectKey        = "autoConnectOnLaunch"
     private static let overlayVisibleKey     = "overlayVisible"
+    private static let overlayHotKeyKey      = "overlayToggleHotKeyEnabled"
     private static let overlayScaleKey       = "overlayScale"
     private static let overlayOpacityKey     = "overlayOpacity"
     private static let overlayHoldDurationKey = "overlayHoldDuration"
@@ -102,6 +110,17 @@ final class Preferences {
     /// Whether the floating overlay panel is shown.
     var overlayVisible: Bool {
         didSet { defaults.set(overlayVisible, forKey: Self.overlayVisibleKey) }
+    }
+
+    /// Whether `GlobalHotKey.displayName` toggles the overlay from any app.
+    /// Posts a notification rather than touching the hotkey directly so
+    /// Preferences stays free of AppKit lifecycle concerns; AppDelegate owns
+    /// the registration and listens for this.
+    var overlayToggleHotKeyEnabled: Bool {
+        didSet {
+            defaults.set(overlayToggleHotKeyEnabled, forKey: Self.overlayHotKeyKey)
+            NotificationCenter.default.post(name: .overlayToggleHotKeyEnabledChanged, object: nil)
+        }
     }
 
     /// Points per "u" (one standard key unit) in the overlay panel.
@@ -357,6 +376,10 @@ final class Preferences {
     init() {
         self.autoConnectOnLaunch = defaults.bool(forKey: Self.autoConnectKey)
         self.overlayVisible      = defaults.bool(forKey: Self.overlayVisibleKey)
+        // Default on: the overlay is otherwise only reachable from Settings,
+        // and a three-modifier combination is unlikely to be in anyone's way.
+        self.overlayToggleHotKeyEnabled =
+            (defaults.object(forKey: Self.overlayHotKeyKey) as? Bool) ?? true
 
         let scale = defaults.double(forKey: Self.overlayScaleKey)
         self.overlayScale = scale > 0 ? scale : 60
