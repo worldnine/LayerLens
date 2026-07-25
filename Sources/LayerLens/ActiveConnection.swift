@@ -72,6 +72,7 @@ final class ActiveConnection: Identifiable {
         layoutResolver: LayoutResolver,
         customLayoutOverride: URL? = nil
     ) async throws {
+        let startedAt = ContinuousClock.now
         let version = try await client.protocolVersion()
         protocolVersion = version
         guard version >= VIAKeycodeMap.minSupportedProtocolVersion else {
@@ -102,7 +103,20 @@ final class ActiveConnection: Identifiable {
         self.definition = definition
         self.layoutSource = source
 
+        // Timings, because how long each stage takes varies by orders of
+        // magnitude across firmware and transports — a wireless split has
+        // measured 30ms to 470ms per round-trip — and "connecting is slow"
+        // is impossible to act on without knowing which stage is slow.
+        Log.info(
+            String(
+                format: "[bootstrap] %@: layout resolved in %.1fs (%@)",
+                keyboard.displayName, Self.seconds(since: startedAt), "\(source)"
+            )
+        )
+
+        let layerCountAt = ContinuousClock.now
         let layers = try await client.layerCount()
+        let keymapAt = ContinuousClock.now
         let keymap = try await client.readKeymap(
             layers: Int(layers),
             rows: definition.rows,
@@ -110,13 +124,94 @@ final class ActiveConnection: Identifiable {
         )
         self.keymap = keymap
         self.selectedLayer = 0
+        Log.info(
+            String(
+                format: "[bootstrap] %@: %d layers in %.1fs, keymap (%dx%d) in %.1fs",
+                keyboard.displayName, Int(layers),
+                Self.seconds(since: layerCountAt, to: keymapAt),
+                definition.rows, definition.cols,
+                Self.seconds(since: keymapAt)
+            )
+        )
 
         // Parse the keyboard's VIA menu definition from the same cached JSON
         // we just used for layout. Free of charge: no extra round-trip.
+        let menusAt = ContinuousClock.now
         self.menus = await layoutResolver.menus(
             vendorID: keyboard.info.vendorID,
             productID: keyboard.info.productID
         )
+        Log.info(
+            String(
+                format: "[bootstrap] %@: menus in %.1fs, total %.1fs",
+                keyboard.displayName,
+                Self.seconds(since: menusAt),
+                Self.seconds(since: startedAt)
+            )
+        )
+    }
+
+    private static func seconds(
+        since start: ContinuousClock.Instant,
+        to end: ContinuousClock.Instant = .now
+    ) -> Double {
+        let d = end - start
+        return Double(d.components.seconds)
+            + Double(d.components.attoseconds) / 1_000_000_000_000_000_000
+    }
+
+    // MARK: - Layer cycling
+
+    /// Keycodes that mean "nothing is bound here": KC_NO and KC_TRANSPARENT.
+    private static let unassignedKeycodes: Set<UInt16> = [0x0000, 0x0001]
+
+    /// Minimum number of assigned keys for a layer to be worth cycling to.
+    ///
+    /// Strictly empty layers barely exist in practice. Encoder positions sit
+    /// in the keymap like any other matrix cell, and firmware defaults tend
+    /// to leave one or two assigned on *every* layer — a Cornix keeps an
+    /// encoder mute (0x00A8) and an encoder click (0x00D3) on all ten layers,
+    /// so layers 5-9 hold exactly two keycodes and nothing else. Both
+    /// positions are in the physical layout, so filtering by "does the layout
+    /// draw this cell" doesn't help either. Treating two-or-fewer as unused
+    /// skips those without hiding a layer that carries a real, if sparse,
+    /// arrangement (the sparsest real layer on that board holds twelve).
+    private static let minimumAssignedKeys = 3
+
+    /// Number of keys actually bound on `layer`.
+    private func assignedKeyCount(onLayer layer: Int) -> Int {
+        guard keymap.indices.contains(layer) else { return 0 }
+        return keymap[layer].reduce(0) { total, row in
+            total + row.count { !Self.unassignedKeycodes.contains($0) }
+        }
+    }
+
+    /// Layers worth showing, in order. Layer 0 is always included — it's the
+    /// base layer, and a keyboard whose base layer is empty has bigger
+    /// problems than this overlay.
+    var populatedLayers: [Int] {
+        let populated = keymap.indices.filter { layer in
+            layer == 0 || assignedKeyCount(onLayer: layer) >= Self.minimumAssignedKeys
+        }
+        return populated.isEmpty ? Array(keymap.indices.prefix(1)) : Array(populated)
+    }
+
+    /// Move `selectedLayer` by `step` places through `populatedLayers`,
+    /// wrapping at both ends. A step of +1 from the last populated layer
+    /// lands back on the first.
+    ///
+    /// If the current layer isn't in the list (the firmware reported a live
+    /// layer we'd otherwise skip), we step from the nearest populated layer
+    /// at or below it, so cycling stays predictable instead of jumping.
+    func cycleLayer(by step: Int) {
+        let layers = populatedLayers
+        guard layers.count > 1 else { return }
+        let index =
+            layers.firstIndex(of: selectedLayer)
+            ?? layers.lastIndex(where: { $0 < selectedLayer })
+            ?? 0
+        let next = (index + step % layers.count + layers.count) % layers.count
+        selectedLayer = layers[next]
     }
 
     /// Write a single keycode at `(layer, row, col)` in the live keymap.
@@ -217,10 +312,14 @@ final class ActiveConnection: Identifiable {
     /// because `handleEvent` ignores no-op transitions where the layer
     /// state already matches what the overlay is showing.
     func startNotifyStream(
+        matrixInferenceEnabled: Bool = false,
         onEvent: @escaping @Sendable @MainActor (LayerLensNotifyEvent) -> Void,
         onModuleDetected: (@Sendable @MainActor () -> Void)? = nil
     ) {
         notifyTask?.cancel()
+        let definition = self.definition
+        let baseLayer = keymap.first ?? []
+        let version = protocolVersion
         notifyTask = Task { [weak self, client, keyboard] in
             let probe: LayerLensNotifyEvent?
             do {
@@ -235,6 +334,31 @@ final class ActiveConnection: Identifiable {
             } else {
                 Log.info("[layerlens_notify] \(keyboard.displayName): no poll response. Push-only mode (or module not installed)")
             }
+
+            // No module? Fall back to inferring layers from the switch matrix,
+            // if the user opted in. Started as a detached task so it doesn't
+            // sit inside the task group below, whose lifetime is tied to the
+            // push stream.
+            let matrixTask: Task<Void, Never>?
+            if probe == nil, matrixInferenceEnabled, let definition {
+                matrixTask = Task { [weak self] in
+                    await Self.runMatrixInferenceLoop(
+                        client: client,
+                        weakSelf: self,
+                        keyboard: keyboard,
+                        inference: MatrixLayerInference(
+                            baseLayer: baseLayer,
+                            protocolVersion: version
+                        ),
+                        rows: definition.rows,
+                        cols: definition.cols,
+                        onEvent: onEvent
+                    )
+                }
+            } else {
+                matrixTask = nil
+            }
+            defer { matrixTask?.cancel() }
 
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { [weak self, client, onEvent] in
@@ -254,6 +378,102 @@ final class ActiveConnection: Identifiable {
                     }
                 }
                 await group.waitForAll()
+            }
+        }
+    }
+
+    /// How often to sample the switch matrix. The read is request/response,
+    /// so the real cadence is whatever the firmware's round-trip allows — on
+    /// an nRF52840 wireless split that has measured anywhere from 30ms to
+    /// ~470ms. This interval only sets the floor.
+    private static let matrixPollInterval: Duration = .milliseconds(25)
+
+    /// Poll the switch matrix and derive layer state from which keys are held.
+    ///
+    /// For firmware that answers `id_switch_matrix_state` but has no
+    /// `layerlens_notify` module — RMK, notably, which is what ships on some
+    /// Vial keyboards. Accuracy is bounded by what a snapshot can express;
+    /// see `MatrixLayerInference` for which layer keys survive that and which
+    /// don't.
+    ///
+    /// Requires Vial to be unlocked. RMK returns zeros while locked, which is
+    /// indistinguishable from "no keys held", so this bails out early rather
+    /// than sit in a loop reporting a permanently empty matrix.
+    private static func runMatrixInferenceLoop(
+        client: VIAClient,
+        weakSelf: ActiveConnection?,
+        keyboard: DiscoveredKeyboard,
+        inference: MatrixLayerInference,
+        rows: Int,
+        cols: Int,
+        onEvent: @escaping @Sendable @MainActor (LayerLensNotifyEvent) -> Void
+    ) async {
+        guard !inference.holdKeys.isEmpty else {
+            Log.info(
+                "[matrix-infer] \(keyboard.displayName): no hold-type layer keys "
+                    + "on the base layer, nothing to infer"
+            )
+            return
+        }
+
+        switch try? await client.vialUnlockStatus() {
+        case .some(let lock) where !lock.unlocked:
+            Log.warn(
+                "[matrix-infer] \(keyboard.displayName): Vial is locked, so the matrix "
+                    + "reads as empty. Unlock in Vial to enable layer inference"
+            )
+            return
+        case nil:
+            Log.info(
+                "[matrix-infer] \(keyboard.displayName): no reply to get_unlock_status; "
+                    + "trying the matrix read anyway"
+            )
+        default:
+            break
+        }
+
+        if !inference.unsupportedLayerKeys.isEmpty {
+            let positions = inference.unsupportedLayerKeys.keys
+                .sorted { ($0.row, $0.col) < ($1.row, $1.col) }
+                .map(\.description)
+                .joined(separator: ", ")
+            Log.warn(
+                "[matrix-infer] \(keyboard.displayName): these layer keys can't be tracked "
+                    + "from held state and will be ignored: \(positions)"
+            )
+        }
+
+        Log.info(
+            "[matrix-infer] \(keyboard.displayName): inferring layers from "
+                + "\(inference.holdKeys.count) hold-type key(s)"
+        )
+
+        var consecutiveFailures = 0
+        while !Task.isCancelled {
+            try? await Task.sleep(for: matrixPollInterval)
+            guard !Task.isCancelled else { return }
+
+            // Same courtesy as runPollLoop: stay quiet while Vial or VIA is
+            // mid-conversation with the keyboard.
+            let elapsedSinceForeign = await client.timeSinceForeignTraffic()
+            if elapsedSinceForeign < VIAClient.coexistenceQuietPeriod { continue }
+
+            do {
+                let held = try await client.switchMatrixState(rows: rows, cols: cols)
+                consecutiveFailures = 0
+                await weakSelf?.handleEvent(inference.event(held: held), sink: onEvent)
+            } catch {
+                consecutiveFailures += 1
+                // 20 misses in a row (~1s of interval plus timeouts) means the
+                // read stopped working — a relock, a disconnect, a firmware
+                // update. Give up rather than hammer a dead endpoint.
+                if consecutiveFailures >= 20 {
+                    Log.warn(
+                        "[matrix-infer] \(keyboard.displayName): giving up after "
+                            + "\(consecutiveFailures) consecutive failures (\(error))"
+                    )
+                    return
+                }
             }
         }
     }

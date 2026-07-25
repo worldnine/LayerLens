@@ -76,6 +76,7 @@ final class Preferences {
     private static let autoConnectKey        = "autoConnectOnLaunch"
     private static let overlayVisibleKey     = "overlayVisible"
     private static let overlayHotKeyKey      = "overlayToggleHotKeyEnabled"
+    private static let matrixInferenceKey    = "matrixLayerInferenceEnabled"
     private static let overlayScaleKey       = "overlayScale"
     private static let overlayOpacityKey     = "overlayOpacity"
     private static let overlayHoldDurationKey = "overlayHoldDuration"
@@ -110,6 +111,16 @@ final class Preferences {
     /// Whether the floating overlay panel is shown.
     var overlayVisible: Bool {
         didSet { defaults.set(overlayVisible, forKey: Self.overlayVisibleKey) }
+    }
+
+    /// Infer layer state by polling the switch matrix, for keyboards whose
+    /// firmware reports which keys are held but not which layers are active.
+    ///
+    /// Off by default, and deliberately so: it only works while Vial is
+    /// unlocked, and an unlocked keyboard will tell *any* process which keys
+    /// are down. That's a real trade the user has to opt into, not a default.
+    var matrixLayerInferenceEnabled: Bool {
+        didSet { defaults.set(matrixLayerInferenceEnabled, forKey: Self.matrixInferenceKey) }
     }
 
     /// Whether `GlobalHotKey.displayName` toggles the overlay from any app.
@@ -380,6 +391,7 @@ final class Preferences {
         // and a three-modifier combination is unlikely to be in anyone's way.
         self.overlayToggleHotKeyEnabled =
             (defaults.object(forKey: Self.overlayHotKeyKey) as? Bool) ?? true
+        self.matrixLayerInferenceEnabled = defaults.bool(forKey: Self.matrixInferenceKey)
 
         let scale = defaults.double(forKey: Self.overlayScaleKey)
         self.overlayScale = scale > 0 ? scale : 60

@@ -212,6 +212,7 @@ final class AppState {
 
         let path = keyboard.info.registryPath
         conn.startNotifyStream(
+            matrixInferenceEnabled: preferences?.matrixLayerInferenceEnabled ?? false,
             onEvent: { [weak self] _ in
                 // The notify handler already updated the connection's state.
                 // Surface this keyboard as the focus and flash the overlay.

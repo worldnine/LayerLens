@@ -386,6 +386,33 @@ struct SettingsView: View {
     private var privacyTab: some View {
         @Bindable var preferences = preferences
         return Form {
+            Section("Layer inference from the switch matrix") {
+                Toggle(
+                    "Infer active layers by polling which keys are held",
+                    isOn: $preferences.matrixLayerInferenceEnabled
+                )
+                Text(
+                    "For keyboards that report held keys but not layer state — RMK firmware, "
+                        + "for example. Only used when the layerlens_notify module isn't present."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Text(
+                    "Requires unlocking Vial, and that has a cost: an unlocked keyboard will "
+                        + "report which keys are down to any process that asks, with no macOS "
+                        + "permission prompt in the way. Lock it again in Vial when you're done."
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                Text(
+                    "Only hold-type layer keys (MO, LT, LM) can be tracked this way. Toggles "
+                        + "(TG, TO, DF, OSL, TT) change state on press, which a snapshot of held "
+                        + "keys can't recover — those layers won't be mirrored."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
             Section("Anonymous usage telemetry") {
                 Toggle("Help improve LayerLens by sharing anonymous usage", isOn: Binding(
                     get: { preferences.telemetryEnabled },
