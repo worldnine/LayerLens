@@ -43,6 +43,34 @@ struct Probe {
             let layers = try await client.layerCount()
             print("Layer count: \(layers)")
 
+            // Which optional id_get_keyboard_value sub-commands does this
+            // firmware answer? switchMatrixState is the interesting one: if
+            // it works, the host can see which physical keys are held and
+            // infer the active layer without any firmware support for layer
+            // reporting. A timeout just means "not implemented".
+            print("\nProbing optional id_get_keyboard_value sub-commands…")
+            for value in [VIAKeyboardValue.uptime, .layoutOptions, .switchMatrixState, .firmwareVersion] {
+                do {
+                    let reply = try await client.keyboardValue(value)
+                    let hex = reply.prefix(12).map { String(format: "%02X", $0) }.joined(separator: " ")
+                    print("  \(value) → \(hex)")
+                } catch {
+                    print("  \(value) → no reply (\(error))")
+                }
+            }
+
+            // RMK only answers the matrix read while Vial is unlocked, and a
+            // locked board returns zeros rather than an error — so check the
+            // lock state before concluding anything from an all-zero read.
+            if let lock = try? await client.vialUnlockStatus() {
+                print("\nVial lock: unlocked=\(lock.unlocked) unlocking_in_progress=\(lock.inProgress)")
+                if !lock.unlocked {
+                    print("  → locked, so switchMatrixState will read as all-zero regardless of keys held.")
+                }
+            } else {
+                print("\nVial lock: no reply to get_unlock_status")
+            }
+
             // Resolve the physical layout from VIA's keyboards repo by VID:PID.
             print("\nResolving layout from the-via/keyboards…")
             let resolver = try LayoutResolver.builtIn()
@@ -75,8 +103,162 @@ struct Probe {
                     print("  R\(r): \(cells)")
                 }
             }
+
+            await compareLatency(client: client)
+
+            await sampleMatrix(
+                client: client,
+                rows: definition.rows,
+                cols: definition.cols,
+                baseLayer: keymap.first ?? [],
+                protocolVersion: version
+            )
         } catch {
             print("VIA error: \(error)")
+        }
+    }
+
+    /// Poll `switchMatrixState` and report which physical keys are held, so a
+    /// human can check three things at once: whether the read works at all,
+    /// whether a split keyboard's far half is included (the central half may
+    /// only report its own matrix), and what the round-trip latency looks
+    /// like if this were driving a live overlay.
+    ///
+    /// Requires Vial to be unlocked; RMK answers with zeros otherwise.
+    static func sampleMatrix(
+        client: VIAClient,
+        rows: Int,
+        cols: Int,
+        baseLayer: [[UInt16]],
+        protocolVersion: UInt16
+    ) async {
+        let seconds = 20
+        let interval = Duration.milliseconds(25)
+        print("\n=== Switch-matrix sampling (\(seconds)s) ===")
+        print("Press keys now. Try every layer key on BOTH halves, one at a time.")
+
+        var latencies: [Double] = []
+        // Split by whether anything was held, to test whether servicing a
+        // real keypress (and syncing the far half of the split) costs more
+        // than an idle read.
+        var idleLatencies: [Double] = []
+        var heldLatencies: [Double] = []
+        var failures = 0
+        var pressed: [String: UInt16] = [:]  // "R3c4" -> keycode on the base layer
+        var previous: [UInt8] = []
+        let deadline = ContinuousClock.now + .seconds(seconds)
+
+        while ContinuousClock.now < deadline {
+            let start = ContinuousClock.now
+            guard let reply = try? await client.keyboardValue(.switchMatrixState) else {
+                failures += 1
+                try? await Task.sleep(for: interval)
+                continue
+            }
+            let elapsed = Self.milliseconds(since: start)
+            latencies.append(elapsed)
+            if reply.dropFirst(2).prefix(8).allSatisfy({ $0 == 0 }) {
+                idleLatencies.append(elapsed)
+            } else {
+                heldLatencies.append(elapsed)
+            }
+
+            // VIA lays the matrix out row-major, ceil(cols/8) bytes per row,
+            // starting after the two echoed opcode bytes. Bit 0 is column 0.
+            let bytesPerRow = (cols + 7) / 8
+            let data = Array(reply.dropFirst(2).prefix(rows * bytesPerRow))
+            if data != previous, !data.isEmpty {
+                previous = data
+                for r in 0 ..< rows {
+                    for c in 0 ..< cols {
+                        let byteIndex = r * bytesPerRow + c / 8
+                        guard byteIndex < data.count else { continue }
+                        guard data[byteIndex] & (1 << UInt8(c % 8)) != 0 else { continue }
+                        let label = "R\(r)c\(c)"
+                        if pressed[label] == nil {
+                            let kc =
+                                (r < baseLayer.count && c < baseLayer[r].count)
+                                ? baseLayer[r][c] : 0
+                            pressed[label] = kc
+                            let name =
+                                QMKKeycodeFormatter.label(for: kc, protocolVersion: protocolVersion)?
+                                .tap ?? String(format: "0x%04X", kc)
+                            let half = r < rows / 2 ? "left" : "right"
+                            print("  \(label)  \(name)   [\(half) half]")
+                        }
+                    }
+                }
+            }
+            try? await Task.sleep(for: interval)
+        }
+
+        print("\n--- Summary ---")
+        if pressed.isEmpty {
+            print("  No key presses detected. Either nothing was pressed, or the")
+            print("  firmware doesn't populate the matrix even while unlocked.")
+        } else {
+            let leftKeys = pressed.keys.filter { Int($0.dropFirst().prefix(1)) ?? 0 < rows / 2 }
+            let rightKeys = pressed.keys.filter { Int($0.dropFirst().prefix(1)) ?? 0 >= rows / 2 }
+            print("  Keys seen: \(pressed.count)")
+            print("  Left half (R0-R\(rows / 2 - 1)):  \(leftKeys.sorted().joined(separator: ", "))")
+            print("  Right half (R\(rows / 2)-R\(rows - 1)): \(rightKeys.sorted().joined(separator: ", "))")
+            if rightKeys.isEmpty {
+                print("  ⚠ Nothing from the right half — the split's far side may not be reported.")
+            }
+        }
+        let attempts = latencies.count + failures
+        print("  Polls: \(attempts) attempted, \(failures) timed out")
+        if !latencies.isEmpty { printLatency("overall  ", latencies) }
+        if !idleLatencies.isEmpty { printLatency("idle     ", idleLatencies) }
+        if !heldLatencies.isEmpty { printLatency("key held ", heldLatencies) }
+        if heldLatencies.isEmpty && !idleLatencies.isEmpty {
+            print("  (no samples with a key held — press and HOLD during the window)")
+        }
+    }
+
+    /// Elapsed milliseconds. `Duration.components` splits into whole seconds
+    /// plus attoseconds, and the seconds half has to be included or anything
+    /// over a second reads as a fraction of one.
+    static func milliseconds(since start: ContinuousClock.Instant) -> Double {
+        let d = ContinuousClock.now - start
+        return Double(d.components.seconds) * 1000
+            + Double(d.components.attoseconds) / 1_000_000_000_000_000
+    }
+
+    static func printLatency(_ label: String, _ ms: [Double]) {
+        let sorted = ms.sorted()
+        let avg = ms.reduce(0, +) / Double(ms.count)
+        let median = sorted[sorted.count / 2]
+        print(
+            String(
+                format: "  %@: min %.1f  median %.1f  avg %.1f  max %.1f ms  (%d samples)",
+                label, sorted.first!, median, avg, sorted.last!, ms.count
+            )
+        )
+    }
+
+    /// Compare the matrix read against a command known to be cheap. If both
+    /// are slow it's the transport; if only the matrix read is slow, it's
+    /// what the firmware does to service it — plausibly gathering the far
+    /// half of a wireless split.
+    static func compareLatency(client: VIAClient) async {
+        print("\n=== Command latency comparison (30 samples each) ===")
+        for (label, value) in [
+            ("uptime          ", VIAKeyboardValue.uptime),
+            ("switchMatrixState", .switchMatrixState),
+        ] {
+            var ms: [Double] = []
+            for _ in 0 ..< 30 {
+                let start = ContinuousClock.now
+                if (try? await client.keyboardValue(value)) != nil {
+                    ms.append(milliseconds(since: start))
+                }
+            }
+            if ms.isEmpty {
+                print("  \(label): no replies")
+            } else {
+                printLatency(label, ms)
+            }
         }
     }
 
