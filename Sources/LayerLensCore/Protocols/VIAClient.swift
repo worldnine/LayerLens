@@ -120,6 +120,20 @@ public actor VIAClient {
         return (UInt16(r[1]) << 8) | UInt16(r[2])
     }
 
+    /// Raw `id_get_keyboard_value` (0x02) read. Returns the whole reply so the
+    /// caller can interpret sub-command-specific payloads itself.
+    ///
+    /// Every sub-command here is optional in the VIA spec and firmware is free
+    /// to ignore any of them, so a timeout is a legitimate answer meaning "not
+    /// implemented" rather than a fault.
+    public func keyboardValue(_ value: VIAKeyboardValue) async throws -> [UInt8] {
+        try await send(
+            command: .getKeyboardValue,
+            payload: [value.rawValue],
+            subOpcode: value.rawValue
+        )
+    }
+
     public func layerCount() async throws -> UInt8 {
         let r = try await send(command: .dynamicKeymapGetLayerCount)
         guard r.count >= 2 else { throw VIAError.shortResponse(command: 0x11, expectedAtLeast: 2, got: r.count) }
@@ -133,6 +147,83 @@ public actor VIAClient {
     // critical bit for LayerLens is the embedded keyboard definition: every
     // Vial firmware ships with its layout JSON compressed (raw LZMA1) into
     // the binary, retrievable via `getSize` + chunked `getDefinition` reads.
+
+    /// Vial's keyboard UID, from `get_keyboard_id`. Reply is written from
+    /// offset 0 (the opcode echo is overwritten) as
+    /// `[vial_protocol: u32 LE, keyboard_uid: u64 LE, ...]`.
+    ///
+    /// The UID identifies the definition baked into the running firmware, so
+    /// it's what makes a cached layout safe to reuse: same UID means the same
+    /// definition, a changed UID means the firmware was reflashed with a
+    /// different one. One round-trip, versus the hundreds that fetching the
+    /// definition itself costs.
+    public func vialKeyboardUID() async throws -> UInt64 {
+        let r = try await send(
+            command: .vial,
+            payload: [VialSubCommand.getKeyboardId.rawValue],
+            matchAny: true
+        )
+        guard r.count >= 12 else {
+            throw VIAError.shortResponse(command: 0xFE, expectedAtLeast: 12, got: r.count)
+        }
+        var uid: UInt64 = 0
+        for i in 0 ..< 8 {
+            uid |= UInt64(r[4 + i]) << (8 * UInt64(i))
+        }
+        return uid
+    }
+
+    /// Which switches are physically held, from `id_switch_matrix_state`.
+    ///
+    /// VIA packs the matrix row-major, `ceil(cols / 8)` bytes per row, after
+    /// the two echoed opcode bytes, with bit 0 of each group being column 0.
+    ///
+    /// An empty set is ambiguous: it means "nothing held" *or* "firmware
+    /// doesn't populate this". RMK in particular answers with zeros while
+    /// Vial is locked, so check ``vialUnlockStatus()`` before reading
+    /// anything into a quiet result.
+    public func switchMatrixState(rows: Int, cols: Int) async throws -> Set<MatrixPosition> {
+        let reply = try await keyboardValue(.switchMatrixState)
+        let bytesPerRow = (cols + 7) / 8
+        let data = Array(reply.dropFirst(2))
+        guard data.count >= rows * bytesPerRow else {
+            throw VIAError.shortResponse(
+                command: 0x02,
+                expectedAtLeast: 2 + rows * bytesPerRow,
+                got: reply.count
+            )
+        }
+
+        var held: Set<MatrixPosition> = []
+        for row in 0 ..< rows {
+            for col in 0 ..< cols {
+                let byte = data[row * bytesPerRow + col / 8]
+                if byte & (1 << UInt8(col % 8)) != 0 {
+                    held.insert(MatrixPosition(row: row, col: col))
+                }
+            }
+        }
+        return held
+    }
+
+    /// Vial's lock state. Reply is `[unlocked, unlocking_in_progress, ...]`
+    /// written from offset 0 (the opcode echo is overwritten), same as
+    /// `getSize`, so this uses `matchAny` too.
+    ///
+    /// Matters because RMK gates `switchMatrixState` behind the unlock: a
+    /// locked keyboard answers the matrix read with zeros rather than an
+    /// error, which is indistinguishable from "no keys held".
+    public func vialUnlockStatus() async throws -> (unlocked: Bool, inProgress: Bool) {
+        let r = try await send(
+            command: .vial,
+            payload: [VialSubCommand.getUnlockStatus.rawValue],
+            matchAny: true
+        )
+        guard r.count >= 2 else {
+            throw VIAError.shortResponse(command: 0xFE, expectedAtLeast: 2, got: r.count)
+        }
+        return (unlocked: r[0] == 1, inProgress: r[1] == 1)
+    }
 
     /// Read the size in bytes of the Vial-embedded compressed layout. The
     /// firmware writes four LE bytes at offsets 0..4 of the response,

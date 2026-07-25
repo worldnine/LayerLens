@@ -157,6 +157,26 @@ public actor LayoutResolver {
         client: VIAClient
     ) async throws -> KeyboardDefinition {
         if viaProtocolVersion == 9 {
+            let key = Self.manifestKey(vid: vendorID, pid: productID)
+
+            // The device fetch walks the definition 32 bytes at a time, so a
+            // few kilobytes of layout costs hundreds of round-trips — minutes
+            // on a wireless split, every single connect. Reuse the cached
+            // copy when the firmware's keyboard UID says it's still the same
+            // definition. One round-trip to check, instead of hundreds.
+            let uid = try? await client.vialKeyboardUID()
+            if let uid, cachedVialUID(key: key) == uid,
+                let cached = readCache(key: key),
+                let json = try? JSONSerialization.jsonObject(with: cached),
+                let definition = try? KLEParser.parseDefinition(
+                    json,
+                    vendorIDOverride: vendorID,
+                    productIDOverride: productID
+                )
+            {
+                return definition
+            }
+
             // Vial: pull definition straight off the device, cache the raw
             // decompressed JSON (not the re-encoded `KeyboardDefinition`)
             // so that `cachedJSON` returns a payload still containing
@@ -167,10 +187,10 @@ public actor LayoutResolver {
                 vendorID: vendorID,
                 productID: productID
             )
-            try? writeCache(
-                key: Self.manifestKey(vid: vendorID, pid: productID),
-                data: loaded.rawJSON
-            )
+            try? writeCache(key: key, data: loaded.rawJSON)
+            // Only record the UID once the payload it describes is safely
+            // cached, so a failed write can't leave the two disagreeing.
+            if let uid { try? writeVialUID(key: key, uid: uid) }
             return loaded.definition
         }
         return try await resolve(vendorID: vendorID, productID: productID)
@@ -244,6 +264,31 @@ public actor LayoutResolver {
 
     private func readCache(key: String) -> Data? {
         try? Data(contentsOf: cacheURL(for: key))
+    }
+
+    /// Sidecar holding the Vial keyboard UID a cached definition came from.
+    /// Kept beside the payload rather than inside it: the cached bytes are the
+    /// verbatim decompressed JSON from the device, and `menus()` re-parses
+    /// them, so injecting our own field would corrupt what callers see.
+    /// Derived from `cacheURL` so it inherits the same filename sanitising —
+    /// cache keys contain a colon, which has no business in a path component.
+    private func vialUIDURL(for key: String) -> URL {
+        cacheURL(for: key).appendingPathExtension("uid")
+    }
+
+    private func cachedVialUID(key: String) -> UInt64? {
+        guard let text = try? String(contentsOf: vialUIDURL(for: key), encoding: .utf8) else {
+            return nil
+        }
+        return UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func writeVialUID(key: String, uid: UInt64) throws {
+        try FileManager.default.createDirectory(
+            at: cacheDirectory,
+            withIntermediateDirectories: true
+        )
+        try String(uid).write(to: vialUIDURL(for: key), atomically: true, encoding: .utf8)
     }
 
     private func writeCache(key: String, data: Data) throws {
