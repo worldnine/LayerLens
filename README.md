@@ -1,10 +1,92 @@
-# LayerLens
+# LayerLens (worldnine fork)
+
+> **This is a modified fork of [FireBall1725/LayerLens](https://github.com/FireBall1725/LayerLens).**
+> It is not the official release and is not endorsed by the upstream author.
+> See [Changes in this fork](#changes-in-this-fork) for what differs, and
+> [Scope of testing](#scope-of-testing) before relying on any of it — the
+> keyboard-facing additions were built against exactly one keyboard.
+>
+> For the original, unmodified project, go upstream.
 
 A native macOS overlay that mirrors the active layers of your QMK / Vial keyboard in real time.
 
 LayerLens is a Swift rewrite of [KeyPeek](https://github.com/srwi/keypeek) (Rust + egui), targeting macOS exclusively for tighter integration with AppKit, IOKit/IOHIDManager, and SwiftUI.
 
 ![LayerLens overlay floating over a desktop, showing a keyboard layout with the active layer highlighted](docs/assets/screenshots/main-overlay.png)
+
+## Changes in this fork
+
+### Layer tracking without a firmware module
+
+Upstream mirrors layers by way of the bundled
+[`layerlens_notify`](./firmware/layerlens_notify) QMK module, which reports
+the firmware's layer state directly. Keyboards that can't run it — anything
+not on QMK — have no way to report layers at all.
+
+This fork adds a fallback that works out the layer state host-side. VIA's
+`id_switch_matrix_state` reports which physical switches are held; the keymap
+says which positions are layer keys; from those two, QMK's `layer_state` can
+be reconstructed without the firmware reporting anything about layers.
+
+It comes with real limits:
+
+- **Only hold-type layer keys.** `MO`, `LT` and `LM` are active exactly while
+  held, so a snapshot recovers them. `TG`, `TO`, `DF`, `OSL` and `TT` change
+  state on the press and outlive it, which no snapshot can express. Those are
+  detected and reported rather than silently mis-handled.
+- **Base-layer keys only.** A layer key that exists solely on a non-base layer
+  isn't recognised.
+- **Vial has to be unlocked**, and an unlocked keyboard reports held keys to
+  any process that asks, with no macOS permission prompt in the way. Off by
+  default; see Settings → Privacy.
+
+### Unlocking Vial from the app
+
+Because the above needs an unlocked keyboard, the fork can drive Vial's unlock
+handshake itself instead of sending you to vial.rocks each time the keyboard
+loses power. It reads the required key combination from the firmware and shows
+it by name, takes keyboard focus while you hold the keys so they aren't typed
+into whatever app was in front, warns in the menu bar while a keyboard is
+unlocked, and re-locks on quit.
+
+### A global hotkey
+
+`⌃⌘L` toggles the overlay from any app. Option is deliberately not part of the
+combination — tiling window managers conventionally claim the whole `alt-`
+space.
+
+### Fixes that also apply upstream
+
+- **Resource bundles in the packaged `.app`.** `Tools/build_app.sh` assumed a
+  flat SPM resource-bundle layout; current toolchains use the standard macOS
+  one, so resources landed one directory too deep and the app crashed on
+  connecting a keyboard. Submitted upstream as
+  [PR #5](https://github.com/FireBall1725/LayerLens/pull/5).
+- **Send timeouts never fired.** `VIAClient.send` runs each command in an
+  unstructured `Task` and awaited it without forwarding cancellation, so
+  `sendWithTimeout` could not stop it and the caller hung forever against
+  firmware that ignores an opcode. Every connect issues exactly such a request
+  — the `0xF1` probe for the notify module.
+- **The cached Vial layout was written but never read**, so every connect
+  re-fetched the definition 32 bytes at a time. Now gated on the firmware's
+  keyboard UID, which changes when the definition does.
+
+## Scope of testing
+
+The layer-inference and Vial-unlock work was developed and verified against a
+single keyboard: a **Cornix** (Vial, `E118:0001`, RMK firmware, protocol v9,
+nRF52840 wireless split). Nothing else has been tried.
+
+What that means in practice:
+
+- The unlock combination is read from the firmware rather than assumed, and the
+  parser is covered by tests for one, two and four keys, for no combination at
+  all, and for combinations containing row 0 / column 0. Only the two-key case
+  has been seen on real hardware.
+- Round-trip latency on that keyboard ranged from 30ms to ~470ms depending on
+  its radio state, which sets how quickly the overlay can follow.
+- Everything here is `swift test`-covered where it can be, but the
+  hardware-facing paths are only as trustworthy as one keyboard makes them.
 
 ## Features
 
@@ -112,6 +194,14 @@ not, why) lives in [PRIVACY.md](./PRIVACY.md).
 
 GPL-3.0-only. See [LICENSE](./LICENSE).
 
+This is a modified version of LayerLens. The changes are listed under
+[Changes in this fork](#changes-in-this-fork) and carried in this repository's
+git history; the licence and the original copyright notices are unchanged.
+
 ## Attribution
 
 LayerLens is a derivative work of [KeyPeek](https://github.com/srwi/keypeek) by Stephan Rumswinkel, also licensed GPL-3.0-only. KeyPeek itself derives portions from [the VIA project](https://github.com/the-via/app).
+
+This fork is a derivative work of [LayerLens](https://github.com/FireBall1725/LayerLens)
+by FireBall1725 (Adaléa). The upstream project is the original; any defects in
+the changes described above are this fork's, not theirs.
