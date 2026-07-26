@@ -320,13 +320,19 @@ final class ActiveConnection: Identifiable {
         let definition = self.definition
         let baseLayer = keymap.first ?? []
         let version = protocolVersion
+        Log.debug(
+            "[layerlens_notify] \(keyboard.displayName): starting notify stream "
+                + "(matrix inference \(matrixInferenceEnabled ? "on" : "off"))"
+        )
         notifyTask = Task { [weak self, client, keyboard] in
+            Log.debug("[layerlens_notify] \(keyboard.displayName): probing for the module")
             let probe: LayerLensNotifyEvent?
             do {
                 probe = try await client.queryLayerState()
             } catch {
                 probe = nil
             }
+            Log.debug("[layerlens_notify] \(keyboard.displayName): probe returned")
             if let event = probe {
                 Log.info("[layerlens_notify] \(keyboard.displayName): poll mode (proto v\(event.protocolVersion))")
                 await self?.handleEvent(event, sink: onEvent)
@@ -416,20 +422,24 @@ final class ActiveConnection: Identifiable {
             return
         }
 
-        switch try? await client.vialUnlockStatus() {
-        case .some(let lock) where !lock.unlocked:
+        // Settle before asking about the lock. `vialUnlockStatus` matches the
+        // next report unconditionally — Vial replies overwrite the opcode echo
+        // with payload, so there's nothing to match on — and the probe above
+        // just timed out, which is exactly when a late reply to the abandoned
+        // request can still turn up and be mistaken for this answer.
+        try? await Task.sleep(for: .milliseconds(250))
+
+        // Report the lock state but never act on it. A false "locked" reading
+        // would otherwise disable inference outright, and this read is easy to
+        // get wrong for the reason above. An actually-locked keyboard just
+        // reports an empty matrix, which costs a poll per interval and
+        // nothing else.
+        if let lock = try? await client.vialUnlockStatus(), !lock.unlocked {
             Log.warn(
-                "[matrix-infer] \(keyboard.displayName): Vial is locked, so the matrix "
-                    + "reads as empty. Unlock in Vial to enable layer inference"
+                "[matrix-infer] \(keyboard.displayName): Vial reports itself locked. If no "
+                    + "layers ever show up, unlock it in Vial — a locked keyboard reports an "
+                    + "empty matrix regardless of what's held"
             )
-            return
-        case nil:
-            Log.info(
-                "[matrix-infer] \(keyboard.displayName): no reply to get_unlock_status; "
-                    + "trying the matrix read anyway"
-            )
-        default:
-            break
         }
 
         if !inference.unsupportedLayerKeys.isEmpty {
@@ -449,6 +459,13 @@ final class ActiveConnection: Identifiable {
         )
 
         var consecutiveFailures = 0
+        // A matrix that never reports anything held is the symptom of a locked
+        // keyboard, and it's silent otherwise — the loop just runs forever
+        // showing layer 0. Say something once, after enough polls that it
+        // can't be someone simply not typing.
+        var pollsSeen = 0
+        var sawAnythingHeld = false
+        let quietPollThreshold = 2000  // ~50s at a 25ms floor
         while !Task.isCancelled {
             try? await Task.sleep(for: matrixPollInterval)
             guard !Task.isCancelled else { return }
@@ -461,6 +478,15 @@ final class ActiveConnection: Identifiable {
             do {
                 let held = try await client.switchMatrixState(rows: rows, cols: cols)
                 consecutiveFailures = 0
+                pollsSeen += 1
+                if !held.isEmpty { sawAnythingHeld = true }
+                if !sawAnythingHeld, pollsSeen == quietPollThreshold {
+                    Log.warn(
+                        "[matrix-infer] \(keyboard.displayName): \(pollsSeen) polls without a "
+                            + "single key registering. Vial is probably locked — unlock it, or "
+                            + "turn layer inference off in Settings → Privacy"
+                    )
+                }
                 await weakSelf?.handleEvent(inference.event(held: held), sink: onEvent)
             } catch {
                 consecutiveFailures += 1
