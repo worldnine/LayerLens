@@ -178,3 +178,48 @@ struct VIAClientTests {
         #expect(v == 10)
     }
 }
+
+extension VIAClientTests {
+
+    @Test("queryLayerState times out against firmware that ignores 0xF1", .timeLimit(.minutes(1)))
+    func layerStateProbeTimesOutOnSilentFirmware() async throws {
+        // RMK and any other firmware without the layerlens_notify module
+        // simply drops the 0xF1 opcode. Nothing comes back, ever.
+        let mock = MockHIDTransport()
+        mock.responder = { _ in nil }
+        let client = VIAClient(transport: mock)
+
+        let start = ContinuousClock.now
+        await #expect(throws: (any Error).self) {
+            _ = try await client.queryLayerState(timeout: .milliseconds(100))
+        }
+        let elapsed = ContinuousClock.now - start
+
+        // The point isn't the exact duration, it's that it returns at all:
+        // `send` runs its work in an unstructured Task, so unless the
+        // cancellation is forwarded explicitly the timeout can't stop it and
+        // the caller hangs forever.
+        #expect(elapsed < .seconds(5))
+    }
+
+    @Test("A timed-out send doesn't wedge the next one", .timeLimit(.minutes(1)))
+    func clientStaysUsableAfterTimeout() async throws {
+        let mock = MockHIDTransport()
+        // Silent for the notify probe, answers everything else.
+        mock.responder = { req in
+            guard req[0] != 0xF1 else { return nil }
+            var r = Data(count: 32)
+            r[0] = req[0]
+            r[1] = 0x00
+            r[2] = 0x0C
+            return r
+        }
+        let client = VIAClient(transport: mock)
+
+        _ = try? await client.queryLayerState(timeout: .milliseconds(100))
+        // The send chain has to have recovered, or every later command
+        // inherits the hang.
+        let version = try await client.protocolVersion()
+        #expect(version == 12)
+    }
+}

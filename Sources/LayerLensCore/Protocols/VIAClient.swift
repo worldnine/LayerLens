@@ -497,7 +497,21 @@ public actor VIAClient {
             )
         }
         sendChain = Task { _ = try? await work.value }
-        return try await work.value
+        // `work` is unstructured, so cancelling whoever is awaiting it here
+        // does *not* reach it on its own — `await work.value` would keep
+        // waiting for a task nobody can stop. Forward the cancellation
+        // explicitly so `performSend`'s cancellation handler runs, drops its
+        // waiter and resumes the continuation.
+        //
+        // Without this, `sendWithTimeout` can't actually time out: it cancels
+        // the group, but the send task never finishes, so the group never
+        // exits. Firmware that ignores an opcode entirely (RMK and the 0xF1
+        // layerlens_notify probe, say) would hang the caller forever.
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     private func performSend(
