@@ -1,5 +1,7 @@
 # LayerLens (worldnine fork)
 
+*English / [日本語](./README.ja.md)*
+
 > **This is a modified fork of [FireBall1725/LayerLens](https://github.com/FireBall1725/LayerLens).**
 > It is not the official release and is not endorsed by the upstream author.
 > See [Changes in this fork](#changes-in-this-fork) for what differs, and
@@ -36,9 +38,25 @@ It comes with real limits:
   detected and reported rather than silently mis-handled.
 - **Base-layer keys only.** A layer key that exists solely on a non-base layer
   isn't recognised.
+- **Short layer visits are missed.** The matrix is polled, and a round-trip
+  costs anywhere from 30ms to ~470ms depending on the keyboard. Anything
+  briefer than that never appears. Tapping into a layer to fire one key and
+  leaving again will usually not register at all.
+- **Tap and hold are indistinguishable.** `LT(1, Esc)` sends Esc when tapped
+  and holds layer 1 when held, and the firmware decides which by its own
+  tapping term. That decision isn't reported, and all the host sees is a
+  switch being down — so a tap caught by a poll briefly shows as a layer
+  change that never happened.
+- **Combos, tap dance and macros that switch layers don't work.** They look
+  like ordinary keys being held.
 - **Vial has to be unlocked**, and an unlocked keyboard reports held keys to
   any process that asks, with no macOS permission prompt in the way. Off by
   default; see Settings → Privacy.
+
+Reconstructing layer state from outside the firmware is a workaround, not an
+equivalent. Where the [`layerlens_notify`](./firmware/layerlens_notify) module
+can be used, it reports what the firmware actually did and none of the above
+applies.
 
 ### Unlocking Vial from the app
 
@@ -110,7 +128,7 @@ What that means in practice:
 
 **Your keyboard**
 - QMK or Vial firmware
-- The bundled [`firmware/layerlens_notify`](./firmware/layerlens_notify) module compiled into the keyboard's firmware — required for live layer events. Static keymap viewing works without it.
+- The bundled [`firmware/layerlens_notify`](./firmware/layerlens_notify) module compiled into the keyboard's firmware — required for live layer events. Static keymap viewing works without it. **Or**, on a Vial keyboard, the matrix inference this fork adds ([see above](#changes-in-this-fork)) — with the caveats listed there.
 - USB or wireless connection with Raw HID exposed
 
 **For development**
