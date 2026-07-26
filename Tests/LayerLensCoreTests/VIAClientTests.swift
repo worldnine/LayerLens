@@ -223,3 +223,100 @@ extension VIAClientTests {
         #expect(version == 12)
     }
 }
+
+/// The unlock combination varies per keyboard — it's whatever the firmware was
+/// built with — so the parser can't assume the two keys the one keyboard we
+/// had to hand happened to use.
+@Suite("Vial unlock status")
+struct VialUnlockStatusTests {
+
+    /// Builds a get_unlock_status reply: two status bytes, then (row, col)
+    /// pairs, then 0xFF padding.
+    static func reply(unlocked: Bool, inProgress: Bool, combo: [(UInt8, UInt8)]) -> Data {
+        var r = Data(repeating: 0xFF, count: 32)
+        r[0] = unlocked ? 1 : 0
+        r[1] = inProgress ? 1 : 0
+        for (i, pair) in combo.enumerated() {
+            r[2 + i * 2] = pair.0
+            r[2 + i * 2 + 1] = pair.1
+        }
+        return r
+    }
+
+    static func client(_ reply: Data) -> VIAClient {
+        let mock = MockHIDTransport()
+        mock.responder = { _ in reply }
+        return VIAClient(transport: mock)
+    }
+
+    @Test("Two-key combination, as measured on a Cornix (A + S at R1c1 / R1c2)")
+    func twoKeys() async throws {
+        let status = try await Self.client(
+            Self.reply(unlocked: true, inProgress: false, combo: [(1, 1), (1, 2)])
+        ).vialUnlockStatus()
+
+        #expect(status.unlocked)
+        #expect(!status.inProgress)
+        #expect(status.unlockCombo == [MatrixPosition(row: 1, col: 1), MatrixPosition(row: 1, col: 2)])
+    }
+
+    @Test("A single-key combination")
+    func oneKey() async throws {
+        let status = try await Self.client(
+            Self.reply(unlocked: false, inProgress: false, combo: [(3, 6)])
+        ).vialUnlockStatus()
+
+        #expect(!status.unlocked)
+        #expect(status.unlockCombo == [MatrixPosition(row: 3, col: 6)])
+    }
+
+    @Test("Four keys, including row 0 / column 0 which must not read as padding")
+    func fourKeysIncludingZero() async throws {
+        let status = try await Self.client(
+            Self.reply(unlocked: false, inProgress: true, combo: [(0, 0), (0, 5), (4, 0), (7, 6)])
+        ).vialUnlockStatus()
+
+        #expect(status.inProgress)
+        #expect(
+            status.unlockCombo == [
+                MatrixPosition(row: 0, col: 0),
+                MatrixPosition(row: 0, col: 5),
+                MatrixPosition(row: 4, col: 0),
+                MatrixPosition(row: 7, col: 6),
+            ]
+        )
+    }
+
+    @Test("Firmware that reports no combination yields an empty list, not garbage")
+    func noCombo() async throws {
+        let status = try await Self.client(
+            Self.reply(unlocked: false, inProgress: false, combo: [])
+        ).vialUnlockStatus()
+
+        #expect(status.unlockCombo.isEmpty)
+    }
+
+    @Test("A reply carrying only the status bytes is still readable")
+    func statusBytesOnly() async throws {
+        var short = Data(count: 2)
+        short[0] = 1
+        short[1] = 0
+        let status = try await Self.client(short).vialUnlockStatus()
+
+        #expect(status.unlocked)
+        #expect(status.unlockCombo.isEmpty)
+    }
+
+    @Test("Parsing stops at the terminator rather than running to the end of the report")
+    func stopsAtTerminator() async throws {
+        // Bytes after the 0xFF terminator are not part of the combination;
+        // reading past it would invent keys out of whatever the firmware left
+        // in the buffer.
+        var r = Self.reply(unlocked: false, inProgress: false, combo: [(2, 3)])
+        r[6] = 0x09
+        r[7] = 0x09
+        let status = try await Self.client(r).vialUnlockStatus()
+
+        #expect(status.unlockCombo == [MatrixPosition(row: 2, col: 3)])
+    }
+}
