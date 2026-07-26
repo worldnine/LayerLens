@@ -15,6 +15,8 @@ struct OverlayView: View {
                let layout = definition.layouts.first,
                !conn.keymap.isEmpty {
                 VStack(spacing: 6) {
+                    lockBanner(for: conn)
+
                     Text(layerHeader(for: conn))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(preferences.colourText)
@@ -47,6 +49,32 @@ struct OverlayView: View {
                     )
                     .padding(8)
             }
+        }
+    }
+
+    /// Tells the user why the overlay is stuck on layer 0.
+    ///
+    /// Layer inference needs the keyboard unlocked, and a locked one reports
+    /// an empty matrix rather than an error — so without this the overlay just
+    /// sits there looking broken. The banner is where the problem is visible,
+    /// rather than buried in Settings or the log.
+    @ViewBuilder
+    private func lockBanner(for conn: ActiveConnection) -> some View {
+        if conn.isInferringFromMatrix, conn.vialLock == .locked {
+            let combo = conn.vialUnlockComboLabels
+            HStack(spacing: 5) {
+                Image(systemName: "lock")
+                Text(
+                    combo.isEmpty
+                        ? "Locked — layers won't update"
+                        : "Locked — hold \(combo.joined(separator: " + ")) to unlock"
+                )
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(preferences.colourText.opacity(0.9))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Color.orange.opacity(0.5)))
         }
     }
 

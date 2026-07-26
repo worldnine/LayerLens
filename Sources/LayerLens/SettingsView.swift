@@ -383,6 +383,75 @@ struct SettingsView: View {
     /// "what's sent / what's not" breakdown the onboarding step uses, so
     /// users who skipped past it (or want a refresher) have the full
     /// picture before deciding.
+    /// Lock state and controls for the focused Vial keyboard. Lives next to
+    /// the inference toggle because that's the only thing the lock gates, and
+    /// discovering "it needs unlocking" from a silent, permanently-empty
+    /// overlay is a miserable way to find out.
+    @ViewBuilder
+    private func vialLockRow(_ conn: ActiveConnection) -> some View {
+        let name = conn.keyboard.info.product ?? conn.keyboard.info.displayVIDPID
+        HStack(spacing: 10) {
+            switch conn.vialLock {
+            case .unlocked:
+                Image(systemName: "lock.open")
+                    .foregroundStyle(.orange)
+                Text("\(name): unlocked")
+                Spacer()
+                Button("Lock") { Task { await conn.lockVial() } }
+            case .locked:
+                Image(systemName: "lock")
+                    .foregroundStyle(.secondary)
+                Text("\(name): locked")
+                Spacer()
+                // Routed through the dedicated window so it can take keyboard
+                // focus — the unlock keys are ordinary letters and would
+                // otherwise be typed into whatever app is in front.
+                Button("Unlock…") {
+                    openWindow(id: "unlock")
+                    NSApp.activate()
+                }
+            case .unlocking(let remaining):
+                ProgressView().controlSize(.small)
+                Text(
+                    remaining > 0
+                        ? "Hold your keyboard's unlock keys… (\(remaining) to go)"
+                        : "Hold your keyboard's unlock keys…"
+                )
+                Spacer()
+            case .unknown:
+                Text("\(name): lock state unknown")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Check") { Task { await conn.refreshVialLock() } }
+            }
+        }
+        .task(id: conn.id) { await conn.refreshVialLock() }
+
+        if conn.vialLock != .unlocked {
+            let combo = conn.vialUnlockComboLabels
+            if !combo.isEmpty {
+                // Reported by the firmware itself via get_unlock_status — the
+                // only source, since the combination lives in the firmware's
+                // build config rather than the layout definition.
+                Text("Hold ")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    + Text(combo.joined(separator: " + "))
+                    .font(.caption.bold())
+                    + Text(" to unlock.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(
+                    "The unlock combination is set by your keyboard's firmware — check its "
+                        + "documentation if this keyboard doesn't report it."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var privacyTab: some View {
         @Bindable var preferences = preferences
         return Form {
@@ -400,10 +469,14 @@ struct SettingsView: View {
                 Text(
                     "Requires unlocking Vial, and that has a cost: an unlocked keyboard will "
                         + "report which keys are down to any process that asks, with no macOS "
-                        + "permission prompt in the way. Lock it again in Vial when you're done."
+                        + "permission prompt in the way. Lock it again when you're done."
                 )
                 .font(.caption)
                 .foregroundStyle(.orange)
+
+                if let conn = state.focusedConnection, conn.supportsVialLock {
+                    vialLockRow(conn)
+                }
                 Text(
                     "Only hold-type layer keys (MO, LT, LM) can be tracked this way. Toggles "
                         + "(TG, TO, DF, OSL, TT) change state on press, which a snapshot of held "

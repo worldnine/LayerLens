@@ -21,6 +21,7 @@ final class ActiveConnection: Identifiable {
     let keyboard: DiscoveredKeyboard
 
     var protocolVersion: UInt16 = 0
+
     var definition: KeyboardDefinition?
     /// Where `definition` came from. Set by `bootstrap` based on the
     /// resolver path that won. Surfaced in the Configure window's stats
@@ -158,6 +159,133 @@ final class ActiveConnection: Identifiable {
         let d = end - start
         return Double(d.components.seconds)
             + Double(d.components.attoseconds) / 1_000_000_000_000_000_000
+    }
+
+    // MARK: - Vial lock
+
+    /// Vial's lock state, as far as we last observed it.
+    ///
+    /// Matters because matrix-based layer inference only works while
+    /// unlocked: a locked keyboard reports an empty matrix rather than an
+    /// error, so without surfacing this the feature just silently shows
+    /// layer 0 forever.
+    enum VialLock: Equatable {
+        case unknown
+        case locked
+        case unlocked
+        /// Handshake in flight; the firmware is waiting for its unlock keys.
+        case unlocking(keysRemaining: UInt8)
+
+        var isUnlocked: Bool { self == .unlocked }
+    }
+
+    var vialLock: VialLock = .unknown
+
+    /// Matrix positions the firmware wants held to unlock, as reported by
+    /// `get_unlock_status`. Empty until we've asked, or if it reports none.
+    var vialUnlockCombo: [MatrixPosition] = []
+
+    /// True while layers are coming from matrix inference rather than the
+    /// firmware module.
+    ///
+    /// Distinct from `hasLiveLayerEvents`, which the inference loop sets too
+    /// (it feeds the same event path), and so can't be used to tell the two
+    /// sources apart. The UI needs the distinction: a locked keyboard only
+    /// matters when inference is what's driving things.
+    var isInferringFromMatrix = false
+
+    func beginMatrixInference() { isInferringFromMatrix = true }
+    func endMatrixInference() { isInferringFromMatrix = false }
+
+    /// Set by `AppState` so the connection can ask for the unlock window.
+    weak var appState: AppState?
+
+    private var hasRequestedUnlockPrompt = false
+
+    /// Ask for the unlock window, at most once per connection.
+    func requestUnlockPromptOnce() {
+        guard !hasRequestedUnlockPrompt else { return }
+        hasRequestedUnlockPrompt = true
+        appState?.requestUnlockPrompt()
+    }
+
+    /// Only Vial firmware has a lock to speak of.
+    var supportsVialLock: Bool { protocolVersion == 9 }
+
+    func refreshVialLock() async {
+        guard supportsVialLock else { return }
+        guard let status = try? await client.vialUnlockStatus() else {
+            vialLock = .unknown
+            return
+        }
+        vialLock = status.unlocked ? .unlocked : .locked
+        if !status.unlockCombo.isEmpty {
+            vialUnlockCombo = status.unlockCombo
+        }
+    }
+
+    /// The unlock combination as key names, resolved through the base layer.
+    /// Falls back to matrix coordinates for positions the layout doesn't draw.
+    var vialUnlockComboLabels: [String] {
+        vialUnlockCombo.map { position in
+            guard keymap.indices.contains(0),
+                keymap[0].indices.contains(position.row),
+                keymap[0][position.row].indices.contains(position.col)
+            else { return position.description }
+            let keycode = keymap[0][position.row][position.col]
+            return QMKKeycodeFormatter.label(for: keycode, protocolVersion: protocolVersion)?.tap
+                ?? position.description
+        }
+    }
+
+    /// Run Vial's unlock handshake, updating `vialLock` as it progresses.
+    ///
+    /// Unlocking is physical by design: the firmware waits for its own key
+    /// combination to be held, so all this can do is start the handshake and
+    /// report how many keys are still outstanding. Which keys those are comes
+    /// from the firmware's config and isn't always in the layout definition,
+    /// so we can't name them — the keyboard's own documentation can.
+    func unlockVial() async {
+        guard supportsVialLock else { return }
+        do {
+            try await client.vialUnlockStart()
+        } catch {
+            Log.warn("[vial] \(keyboard.displayName): unlock_start failed: \(error)")
+            await refreshVialLock()
+            return
+        }
+        vialLock = .unlocking(keysRemaining: 0)
+        Log.info("[vial] \(keyboard.displayName): unlock handshake started")
+
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
+            if Task.isCancelled { break }
+            if let poll = try? await client.vialUnlockPoll() {
+                if poll.unlocked {
+                    vialLock = .unlocked
+                    Log.info("[vial] \(keyboard.displayName): unlocked")
+                    return
+                }
+                vialLock = .unlocking(keysRemaining: poll.keysRemaining)
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        Log.warn("[vial] \(keyboard.displayName): unlock timed out after 30s")
+        await refreshVialLock()
+    }
+
+    /// Re-lock. Worth offering prominently: while unlocked, any process that
+    /// can open Raw HID can read which keys are held.
+    func lockVial() async {
+        guard supportsVialLock else { return }
+        do {
+            try await client.vialLock()
+            vialLock = .locked
+            Log.info("[vial] \(keyboard.displayName): locked")
+        } catch {
+            Log.warn("[vial] \(keyboard.displayName): lock failed: \(error)")
+            await refreshVialLock()
+        }
     }
 
     // MARK: - Layer cycling
@@ -429,17 +557,25 @@ final class ActiveConnection: Identifiable {
         // request can still turn up and be mistaken for this answer.
         try? await Task.sleep(for: .milliseconds(250))
 
-        // Report the lock state but never act on it. A false "locked" reading
+        // Refresh the published lock state — the menu bar badge and overlay
+        // banner read it — but never act on it here. A false "locked" reading
         // would otherwise disable inference outright, and this read is easy to
         // get wrong for the reason above. An actually-locked keyboard just
         // reports an empty matrix, which costs a poll per interval and
         // nothing else.
-        if let lock = try? await client.vialUnlockStatus(), !lock.unlocked {
+        await weakSelf?.refreshVialLock()
+        if await weakSelf?.vialLock == .locked {
             Log.warn(
                 "[matrix-infer] \(keyboard.displayName): Vial reports itself locked. If no "
-                    + "layers ever show up, unlock it in Vial — a locked keyboard reports an "
-                    + "empty matrix regardless of what's held"
+                    + "layers ever show up, unlock it — a locked keyboard reports an empty "
+                    + "matrix regardless of what's held"
             )
+            // Inference was asked for and can't work like this, so put the
+            // unlock window in front of the user rather than making them go
+            // looking. Once per connection: after that the menu bar item and
+            // the overlay banner are enough, and a window that keeps coming
+            // back is worse than one that's missed.
+            await weakSelf?.requestUnlockPromptOnce()
         }
 
         if !inference.unsupportedLayerKeys.isEmpty {
@@ -457,6 +593,8 @@ final class ActiveConnection: Identifiable {
             "[matrix-infer] \(keyboard.displayName): inferring layers from "
                 + "\(inference.holdKeys.count) hold-type key(s)"
         )
+        await weakSelf?.beginMatrixInference()
+        defer { Task { @MainActor [weak weakSelf] in weakSelf?.endMatrixInference() } }
 
         var consecutiveFailures = 0
         // A matrix that never reports anything held is the symptom of a locked

@@ -34,6 +34,18 @@ final class AppState {
     /// Set by `LayerLensApp` so live layer-notify events can flash the overlay.
     weak var overlay: OverlayController?
 
+    /// Bumped when a keyboard needs unlocking before layer inference can do
+    /// anything. `MenuBarLabel` watches it and opens the unlock window.
+    ///
+    /// Routed through state rather than called directly because SwiftUI's
+    /// `openWindow` only exists in a view's environment, and the thing that
+    /// discovers the locked keyboard is the inference loop. A counter rather
+    /// than a flag so a second request can't be swallowed by the first still
+    /// being set.
+    var unlockPromptRequests: Int = 0
+
+    func requestUnlockPrompt() { unlockPromptRequests += 1 }
+
     /// Drives the per-keyboard Configure window. Set by the menu bar / settings
     /// before calling openWindow(id: "config"); the Window scene reads this to
     /// pick which keyboard to render.
@@ -169,6 +181,7 @@ final class AppState {
         }
         let client = VIAClient(transport: device)
         let conn = ActiveConnection(keyboard: keyboard, device: device, client: client)
+        conn.appState = self
         connections[keyboard.info.registryPath] = conn
 
         do {
@@ -194,6 +207,13 @@ final class AppState {
 
         focusedKeyboardPath = keyboard.info.registryPath
         lastMessage = "\(keyboard.displayName) connected"
+
+        // Read the Vial lock state up front. The menu bar badge and the
+        // overlay banner both key off it, and neither has anywhere sensible
+        // to fetch it from — leaving it unresolved until someone happens to
+        // open Settings means the "this keyboard is unlocked" warning stays
+        // invisible exactly when it matters.
+        await conn.refreshVialLock()
 
         // Telemetry: report the keyboard's VID:PID, kind, and protocol
         // version so we can build keyboard-popularity histograms.

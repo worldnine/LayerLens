@@ -36,6 +36,22 @@ struct Probe {
 
         let client = VIAClient(transport: device)
 
+        // `layerlens-probe unlock` runs just the unlock handshake and exits,
+        // so it can be used interactively without the full dump scrolling past.
+        if CommandLine.arguments.dropFirst().first == "unlock" {
+            await runUnlock(client: client)
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "lock" {
+            do {
+                try await client.vialLock()
+                print("Locked.")
+            } catch {
+                print("lock failed: \(error)")
+            }
+            return
+        }
+
         do {
             let version = try await client.protocolVersion()
             print("VIA protocol version: \(version)")
@@ -62,8 +78,16 @@ struct Probe {
             // RMK only answers the matrix read while Vial is unlocked, and a
             // locked board returns zeros rather than an error — so check the
             // lock state before concluding anything from an all-zero read.
+            // vial-qmk packs the unlock combo's matrix positions into
+            // get_unlock_status from offset 2 as (row, col) pairs. Dump the
+            // raw reply so we can see whether this firmware does the same.
+            if let raw = try? await client.vialRaw(.getUnlockStatus) {
+                let hex = raw.prefix(16).map { String(format: "%02X", $0) }.joined(separator: " ")
+                print("\nget_unlock_status raw: \(hex)")
+            }
+
             if let lock = try? await client.vialUnlockStatus() {
-                print("\nVial lock: unlocked=\(lock.unlocked) unlocking_in_progress=\(lock.inProgress)")
+                print("Vial lock: unlocked=\(lock.unlocked) unlocking_in_progress=\(lock.inProgress)")
                 if !lock.unlocked {
                     print("  → locked, so switchMatrixState will read as all-zero regardless of keys held.")
                 }
@@ -116,6 +140,46 @@ struct Probe {
         } catch {
             print("VIA error: \(error)")
         }
+    }
+
+    /// Drive Vial's unlock handshake from here, to find out whether a host can
+    /// do it without the Vial app in the loop.
+    ///
+    /// Run with `unlock` as the first argument. The firmware wants its unlock
+    /// combination physically held, so this can only ask and wait.
+    static func runUnlock(client: VIAClient) async {
+        print("\n=== Vial unlock ===")
+        if let before = try? await client.vialUnlockStatus(), before.unlocked {
+            print("Already unlocked. Nothing to do.")
+            return
+        }
+
+        do {
+            try await client.vialUnlockStart()
+        } catch {
+            print("unlock_start failed: \(error)")
+            return
+        }
+        print("Handshake started. HOLD your keyboard's unlock key combination now…")
+
+        let deadline = ContinuousClock.now + .seconds(30)
+        var lastRemaining: UInt8?
+        while ContinuousClock.now < deadline {
+            guard let poll = try? await client.vialUnlockPoll() else {
+                try? await Task.sleep(for: .milliseconds(200))
+                continue
+            }
+            if poll.keysRemaining != lastRemaining {
+                lastRemaining = poll.keysRemaining
+                print("  keys still to hold: \(poll.keysRemaining)")
+            }
+            if poll.unlocked {
+                print("✓ Unlocked.")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        print("✗ Timed out after 30s. Still locked.")
     }
 
     /// Poll `switchMatrixState` and report which physical keys are held, so a

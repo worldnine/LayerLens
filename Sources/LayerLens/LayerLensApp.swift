@@ -77,6 +77,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Telemetry.send("App.Launched", preferences: preferences)
     }
 
+    /// Re-lock any keyboard we unlocked before the process goes away.
+    ///
+    /// An unlocked keyboard reports held keys to any process that asks, with
+    /// no macOS permission prompt in the way, so leaving one unlocked past the
+    /// lifetime of the app that needed it is pure downside. Termination is
+    /// deferred until the locks land, with a ceiling so a wedged connection
+    /// can't stop the app from quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let unlocked = appState.connections.values.filter { $0.vialLock == .unlocked }
+        guard !unlocked.isEmpty else { return .terminateNow }
+
+        Task { @MainActor in
+            let locking = Task { @MainActor in
+                for conn in unlocked { await conn.lockVial() }
+            }
+            // Cancellation reaches the in-flight send now that `VIAClient.send`
+            // forwards it, so an unresponsive keyboard costs 3 seconds, not a
+            // hung quit.
+            let watchdog = Task {
+                try? await Task.sleep(for: .seconds(3))
+                locking.cancel()
+            }
+            await locking.value
+            watchdog.cancel()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     /// Register the overlay-toggle hotkey (when enabled) and keep it in step
     /// with the Settings toggle. Unregistering on disable matters: a live
     /// registration swallows the keystroke process-wide, so leaving it
@@ -112,10 +141,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// is in scope; AppDelegate doesn't have it.
 struct MenuBarLabel: View {
     @Environment(Preferences.self) private var preferences
+    @Environment(AppState.self) private var state
     @Environment(\.openWindow) private var openWindow
 
+    /// Any keyboard currently sitting unlocked. Worth surfacing constantly:
+    /// while unlocked, the keyboard reports held keys to any process that
+    /// asks, and the Settings warning is only visible with Settings open —
+    /// which is exactly not when someone forgets they left it that way.
+    private var hasUnlockedKeyboard: Bool {
+        state.connections.values.contains { $0.vialLock == .unlocked }
+    }
+
     var body: some View {
-        Image(systemName: "keyboard")
+        // `lock.open.trianglebadge.exclamationmark` rather than a keyboard
+        // glyph with a badge: the keyboard.badge.* family has no
+        // exclamationmark variant, and a systemName that doesn't exist
+        // renders as nothing at all rather than failing loudly.
+        Image(systemName: hasUnlockedKeyboard ? "lock.open.trianglebadge.exclamationmark" : "keyboard")
+            .help(
+                hasUnlockedKeyboard
+                    ? "A keyboard is unlocked for layer inference — it reports held keys to any app"
+                    : "LayerLens"
+            )
+            // The label is the one view that's always instantiated, so it's
+            // where a request from non-view code (the inference loop finding a
+            // locked keyboard) gets turned into an actual window. Deliberately
+            // no NSApp.activate here: the window appears without stealing
+            // focus, and only takes it once the user presses Unlock.
+            .onChange(of: state.unlockPromptRequests) { _, newValue in
+                guard newValue > 0 else { return }
+                openWindow(id: "unlock")
+            }
             .task {
                 // 250ms is enough for the Window scene plumbing to settle
                 // so `openWindow(id:)` actually finds the suppressed
@@ -153,6 +209,7 @@ struct LayerLensApp: App {
     var body: some Scene {
         MenuBarExtra {
             MenuBarMenuView(updater: appDelegate.updater)
+                .environment(appDelegate.appState)
         } label: {
             // The label view is the only piece of the MenuBarExtra scene
             // that renders eagerly at app launch (the menu content body
@@ -162,6 +219,10 @@ struct LayerLensApp: App {
             // hooks.
             MenuBarLabel()
                 .environment(appDelegate.preferences)
+                // Needed for the unlocked-keyboard warning badge. Missing it
+                // is a launch crash, not a blank icon: reading an absent
+                // @Environment(AppState.self) traps.
+                .environment(appDelegate.appState)
         }
         .menuBarExtraStyle(.menu)
 
@@ -202,6 +263,17 @@ struct LayerLensApp: App {
         // About panel, opened from the menu bar's "About LayerLens" item.
         // .contentSize so the AboutView's intrinsic size determines the
         // window dimensions; we don't want it resizable.
+        // Its own window rather than a sheet in Settings, because the point is
+        // to hold keyboard focus while the user presses the unlock keys — see
+        // VialUnlockView. A sheet would work too, but only if Settings happens
+        // to be open, and the overlay needs to be able to summon this as well.
+        Window("Unlock Keyboard", id: "unlock") {
+            VialUnlockView()
+                .environment(appDelegate.appState)
+        }
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+
         Window("About LayerLens", id: "about") {
             AboutView()
                 .environment(appDelegate.preferences)

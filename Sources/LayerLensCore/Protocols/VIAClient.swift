@@ -173,6 +173,57 @@ public actor VIAClient {
         return uid
     }
 
+    /// Raw reply to a Vial sub-command, for diagnostics. Vial replies
+    /// overwrite the opcode echo with payload, hence `matchAny`.
+    public func vialRaw(_ sub: VialSubCommand) async throws -> [UInt8] {
+        try await send(command: .vial, payload: [sub.rawValue], matchAny: true)
+    }
+
+    /// Begin Vial's unlock handshake.
+    ///
+    /// Unlocking is deliberately physical: the firmware wants a specific key
+    /// combination held down, so nothing on the host can complete it alone.
+    /// Call this, tell the user to hold their keyboard's unlock keys, then
+    /// poll ``vialUnlockPoll()`` until it reports unlocked. Which keys those
+    /// are lives in the firmware's own config and isn't necessarily in the
+    /// layout definition, so we can't always name them — the user knows.
+    public func vialUnlockStart() async throws {
+        _ = try await send(
+            command: .vial,
+            payload: [VialSubCommand.unlockStart.rawValue],
+            matchAny: true
+        )
+    }
+
+    /// Progress of an in-flight unlock. Reply is
+    /// `[unlocked, unlocking_in_progress, keys_remaining, ...]` from offset 0.
+    ///
+    /// `keysRemaining` is the firmware's own countdown of unlock keys not yet
+    /// held; it reaches zero as the combination is completed.
+    public func vialUnlockPoll() async throws
+        -> (unlocked: Bool, inProgress: Bool, keysRemaining: UInt8)
+    {
+        let r = try await send(
+            command: .vial,
+            payload: [VialSubCommand.unlockPoll.rawValue],
+            matchAny: true
+        )
+        guard r.count >= 3 else {
+            throw VIAError.shortResponse(command: 0xFE, expectedAtLeast: 3, got: r.count)
+        }
+        return (unlocked: r[0] == 1, inProgress: r[1] == 1, keysRemaining: r[2])
+    }
+
+    /// Re-lock the keyboard. Worth doing when done: while unlocked, any
+    /// process that can open Raw HID can read which keys are held.
+    public func vialLock() async throws {
+        _ = try await send(
+            command: .vial,
+            payload: [VialSubCommand.lock.rawValue],
+            matchAny: true
+        )
+    }
+
     /// Which switches are physically held, from `id_switch_matrix_state`.
     ///
     /// VIA packs the matrix row-major, `ceil(cols / 8)` bytes per row, after
@@ -206,14 +257,27 @@ public actor VIAClient {
         return held
     }
 
-    /// Vial's lock state. Reply is `[unlocked, unlocking_in_progress, ...]`
-    /// written from offset 0 (the opcode echo is overwritten), same as
-    /// `getSize`, so this uses `matchAny` too.
+    /// Vial's lock state, plus the key combination that unlocks it.
+    public struct VialLockStatus: Sendable, Equatable {
+        public let unlocked: Bool
+        public let inProgress: Bool
+        /// Matrix positions that have to be held simultaneously to unlock.
+        /// Empty if the firmware doesn't report any.
+        public let unlockCombo: [MatrixPosition]
+    }
+
+    /// Read the lock state. Reply is written from offset 0 (the opcode echo is
+    /// overwritten), same as `getSize`, so this uses `matchAny` too.
     ///
     /// Matters because RMK gates `switchMatrixState` behind the unlock: a
     /// locked keyboard answers the matrix read with zeros rather than an
     /// error, which is indistinguishable from "no keys held".
-    public func vialUnlockStatus() async throws -> (unlocked: Bool, inProgress: Bool) {
+    ///
+    /// Past the two status bytes, the firmware lists the unlock combination as
+    /// `(row, col)` pairs terminated by `0xFF` — the only way to learn it,
+    /// since the combination lives in the firmware's build config and Vial's
+    /// tooling explicitly refuses to carry it in the layout definition.
+    public func vialUnlockStatus() async throws -> VialLockStatus {
         let r = try await send(
             command: .vial,
             payload: [VialSubCommand.getUnlockStatus.rawValue],
@@ -222,7 +286,18 @@ public actor VIAClient {
         guard r.count >= 2 else {
             throw VIAError.shortResponse(command: 0xFE, expectedAtLeast: 2, got: r.count)
         }
-        return (unlocked: r[0] == 1, inProgress: r[1] == 1)
+
+        var combo: [MatrixPosition] = []
+        var i = 2
+        while i + 1 < r.count {
+            let row = r[i]
+            let col = r[i + 1]
+            if row == 0xFF || col == 0xFF { break }
+            combo.append(MatrixPosition(row: Int(row), col: Int(col)))
+            i += 2
+        }
+
+        return VialLockStatus(unlocked: r[0] == 1, inProgress: r[1] == 1, unlockCombo: combo)
     }
 
     /// Read the size in bytes of the Vial-embedded compressed layout. The
